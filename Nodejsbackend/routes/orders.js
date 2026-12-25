@@ -1,64 +1,54 @@
+
 const express = require("express");
 const pool = require("../db");
 const router = express.Router();
 
 // =====================================================
-// CASHFREE CONFIGURATION AND DATABASE
+// COMMON HELPERS
 // =====================================================
 
-const ensureCashfreeTable = async () => {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS cashfree_payments (
-      id BIGSERIAL PRIMARY KEY,
-      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-      cashfree_order_id VARCHAR(100) UNIQUE NOT NULL,
-      payment_amount NUMERIC(12,2) NOT NULL,
-      payment_status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
-      cf_payment_id VARCHAR(100),
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW()
-    );
-  `);
+const money = (value) => Number(Number(value || 0).toFixed(2));
 
-  await pool.query(`
-    ALTER TABLE cashfree_payments
-    ADD COLUMN IF NOT EXISTS cf_payment_id VARCHAR(100);
-  `);
+const parseJson = (value, fallback = null) => {
+  if (value == null) return fallback;
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
 };
 
-// Cashfree configuration
 const getCashfreeConfig = () => {
-  const environment = String(process.env.CASHFREE_ENV || "SANDBOX")
-    .trim()
-    .toUpperCase();
+  const environment = String(
+    process.env.CASHFREE_ENV || "SANDBOX"
+  ).trim().toUpperCase();
 
-  const appId = String(process.env.CASHFREE_APP_ID || "").trim();
-  const secretKey = String(process.env.CASHFREE_SECRET_KEY || "").trim();
+  const appId = String(
+    process.env.CASHFREE_APP_ID || ""
+  ).trim();
+
+  const secretKey = String(
+    process.env.CASHFREE_SECRET_KEY || ""
+  ).trim();
 
   const apiVersion = String(
     process.env.CASHFREE_API_VERSION || "2025-01-01"
   ).trim();
 
   if (!["SANDBOX", "PRODUCTION"].includes(environment)) {
-    throw new Error(
-      "Invalid CASHFREE_ENV. Use SANDBOX or PRODUCTION."
-    );
+    throw new Error("CASHFREE_ENV must be SANDBOX or PRODUCTION");
   }
 
   if (!appId || !secretKey) {
-    throw new Error(
-      "Cashfree credentials are missing. Configure CASHFREE_APP_ID and CASHFREE_SECRET_KEY in Railway."
-    );
+    throw new Error("Cashfree API credentials are missing");
   }
 
   return {
     environment,
-
-    baseUrl:
-      environment === "PRODUCTION"
-        ? "https://api.cashfree.com/pg"
-        : "https://sandbox.cashfree.com/pg",
-
+    baseUrl: environment === "PRODUCTION"
+      ? "https://api.cashfree.com/pg"
+      : "https://sandbox.cashfree.com/pg",
     headers: {
       "Content-Type": "application/json",
       "Accept": "application/json",
@@ -69,40 +59,155 @@ const getCashfreeConfig = () => {
   };
 };
 
-// Parse Cashfree responses
-const readJsonResponse = async response => {
-  const raw = await response.text();
-
-  if (!raw) return {};
-
+const readResponse = async (response) => {
+  const text = await response.text();
+  if (!text) return {};
   try {
-    return JSON.parse(raw);
+    return JSON.parse(text);
   } catch {
-    return {
-      message: raw.slice(0, 500)
-    };
+    return { message: text.slice(0, 500) };
   }
 };
 
-// Currency helper
-const money = value =>
-  Number(Number(value || 0).toFixed(2));
-
-// Order amount helper
-const getOrderAmounts = order => {
-  const totalAmount = money(order.total_amount);
-  const advancePaid = money(order.advance_paid);
-  const balanceDue = money(order.balance_due);
-
-  return {
-    totalAmount,
-    advancePaid,
-    balanceDue
-  };
+const ensureCashfreeTable = async (client = pool) => {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS cashfree_payments (
+      id BIGSERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      cashfree_order_id VARCHAR(100) UNIQUE NOT NULL,
+      payment_amount NUMERIC(12,2) NOT NULL,
+      payment_status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+      cf_payment_id VARCHAR(100),
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `);
 };
 
+const getAmounts = (order) => ({
+  totalAmount: money(order.total_amount),
+  advancePaid: money(order.advance_paid),
+  balanceDue: money(order.balance_due)
+});
+
 // =====================================================
-// 1. CHECKOUT
+// 1. ADD PRODUCT TO CART
+// POST /order/addcart
+// =====================================================
+
+router.post("/addcart", async (req, res) => {
+  const { userId, product } = req.body;
+
+  if (!userId || !product || !product.name) {
+    return res.status(400).json({
+      success: false,
+      message: "userId and product name are required"
+    });
+  }
+
+  const price = Number(product.price);
+  const quantity = Number(product.quantity || 1);
+
+  if (!Number.isFinite(price) || price < 0 ||
+      !Number.isFinite(quantity) || quantity <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid price or quantity"
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO carts
+       (user_id, image, name, price, quantity, weight, purity, added_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
+       RETURNING *`,
+      [
+        userId,
+        product.image || null,
+        product.name,
+        price,
+        quantity,
+        product.weight || null,
+        product.purity || null
+      ]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Product added to cart",
+      cartItem: result.rows[0]
+    });
+  } catch (error) {
+    console.error("Add cart error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to add product to cart"
+    });
+  }
+});
+
+// =====================================================
+// 2. GET CART
+// GET /order/cartlist/:userId
+// =====================================================
+
+router.get("/cartlist/:userId", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT * FROM carts
+       WHERE user_id = $1
+       ORDER BY added_at DESC`,
+      [req.params.userId]
+    );
+
+    return res.json({
+      success: true,
+      cart: result.rows
+    });
+  } catch (error) {
+    console.error("Cart list error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch cart"
+    });
+  }
+});
+
+// =====================================================
+// 3. DELETE CART ITEM
+// DELETE /order/cartdelete/:cartId
+// =====================================================
+
+router.delete("/cartdelete/:cartId", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `DELETE FROM carts WHERE id = $1 RETURNING *`,
+      [req.params.cartId]
+    );
+
+    if (!result.rowCount) {
+      return res.status(404).json({
+        success: false,
+        message: "Cart item not found"
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Cart item deleted"
+    });
+  } catch (error) {
+    console.error("Delete cart error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to delete cart item"
+    });
+  }
+});
+
+// =====================================================
+// 4. CHECKOUT
 // POST /order/checkout
 // =====================================================
 
@@ -118,7 +223,7 @@ router.post("/checkout", async (req, res) => {
   if (!userId || !addressId || !paymentMethod) {
     return res.status(400).json({
       success: false,
-      error: "Missing required checkout parameters"
+      message: "userId, addressId and paymentMethod are required"
     });
   }
 
@@ -127,7 +232,7 @@ router.post("/checkout", async (req, res) => {
   if (!["upi", "cod"].includes(method)) {
     return res.status(400).json({
       success: false,
-      error: "Payment method must be upi or cod"
+      message: "paymentMethod must be upi or cod"
     });
   }
 
@@ -135,28 +240,24 @@ router.post("/checkout", async (req, res) => {
 
   try {
     client = await pool.connect();
-
     await client.query("BEGIN");
 
     const addressResult = await client.query(
-      `SELECT *
-       FROM addresses
-       WHERE user_id = $1 AND id = $2`,
-      [userId, addressId]
+      `SELECT * FROM addresses
+       WHERE id = $1 AND user_id = $2`,
+      [addressId, userId]
     );
 
     if (!addressResult.rowCount) {
       await client.query("ROLLBACK");
-
-      return res.status(400).json({
+      return res.status(404).json({
         success: false,
-        error: "Address not found"
+        message: "Delivery address not found"
       });
     }
 
     const cartResult = await client.query(
-      `SELECT *
-       FROM carts
+      `SELECT * FROM carts
        WHERE user_id = $1
        FOR UPDATE`,
       [userId]
@@ -164,99 +265,66 @@ router.post("/checkout", async (req, res) => {
 
     if (!cartResult.rowCount) {
       await client.query("ROLLBACK");
-
       return res.status(400).json({
         success: false,
-        error: "No items in cart"
+        message: "Cart is empty"
       });
     }
 
     let subtotal = 0;
-    const orderSummary = [];
 
     for (const item of cartResult.rows) {
       const price = Number(item.price);
-      const quantity = Number(item.quantity) || 1;
+      const quantity = Number(item.quantity || 1);
 
-      if (
-        !Number.isFinite(price) ||
-        price < 0 ||
-        !Number.isFinite(quantity) ||
-        quantity <= 0
-      ) {
-        throw new Error("Invalid cart item price or quantity");
+      if (!Number.isFinite(price) || price < 0 ||
+          !Number.isFinite(quantity) || quantity <= 0) {
+        throw new Error("Invalid cart item");
       }
 
       subtotal += price * quantity;
-      orderSummary.push(item);
     }
 
     subtotal = money(subtotal);
 
     if (subtotal <= 0) {
-      await client.query("ROLLBACK");
-
-      return res.status(400).json({
-        success: false,
-        error: "Invalid order total"
-      });
+      throw new Error("Invalid order total");
     }
 
-    let advancePaid = 0;
-    let balanceDue = subtotal;
-    let paymentStatus = "pending";
     let initialPaymentType = "cod";
-    let requestedAdvance = 0;
 
     if (method === "upi") {
-      requestedAdvance = money(advancePaidAmount || 0);
+      const requestedAmount = money(advancePaidAmount);
 
-      if (
-        !Number.isFinite(requestedAdvance) ||
-        requestedAdvance <= 0 ||
-        requestedAdvance > subtotal
-      ) {
+      if (requestedAmount <= 0 || requestedAmount > subtotal) {
         await client.query("ROLLBACK");
-
         return res.status(400).json({
           success: false,
-          error: "Enter a valid advance payment amount"
+          message: "Enter a valid payment amount"
         });
       }
 
-      if (requestedAdvance === subtotal) {
-        initialPaymentType = "full";
-      } else {
-        const percentage = Math.round(
-          (requestedAdvance / subtotal) * 100
-        );
-
-        initialPaymentType = [10, 20, 50, 75].includes(percentage)
-          ? `${percentage}%`
-          : "partial";
-      }
+      initialPaymentType =
+        requestedAmount === subtotal ? "full" : "partial";
     }
 
-    const insertResult = await client.query(
+    // Requested advance is NOT a verified payment.
+    // Only successful Cashfree verification updates advance_paid.
+
+    const advancePaid = 0;
+    const balanceDue = subtotal;
+
+    const orderResult = await client.query(
       `INSERT INTO orders (
-        user_id,
-        address_id,
-        address,
-        payment_method,
-        expected_delivery,
-        subtotal,
-        total_amount,
-        order_summary,
-        status,
-        payment_status,
-        order_date,
-        advance_paid,
-        balance_due,
+        user_id, address_id, address, payment_method,
+        expected_delivery, subtotal, total_amount,
+        order_summary, status, payment_status,
+        order_date, advance_paid, balance_due,
         initial_payment_type
       )
       VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8,
-        'processing', $9, NOW(), $10, $11, $12
+        $1,$2,$3,$4,$5,$6,$7,$8,
+        'processing','pending',NOW(),$9,$10,$11
       )
       RETURNING *`,
       [
@@ -267,15 +335,12 @@ router.post("/checkout", async (req, res) => {
         expectedDelivery || null,
         subtotal,
         subtotal,
-        JSON.stringify(orderSummary),
-        paymentStatus,
+        JSON.stringify(cartResult.rows),
         advancePaid,
         balanceDue,
         initialPaymentType
       ]
     );
-
-    const order = insertResult.rows[0];
 
     if (method === "cod") {
       await client.query(
@@ -289,93 +354,105 @@ router.post("/checkout", async (req, res) => {
     return res.status(201).json({
       success: true,
       message: "Order created successfully",
-      orderId: order.id,
+      orderId: orderResult.rows[0].id,
       totalAmount: subtotal,
-      requestedAdvanceAmount: requestedAdvance,
-      advancePaid: 0,
-      balanceDue: subtotal,
+      advancePaid,
+      balanceDue,
       paymentMethod: method,
       paymentStatus: "pending",
       initialPaymentType,
-      status: "processing",
-      nextStep:
-        method === "upi"
-          ? "Call POST /order/cashfree/create-order to start payment"
-          : "Order placed successfully"
+      nextStep: method === "upi"
+        ? "Create Cashfree payment session"
+        : "Order placed"
     });
-
   } catch (error) {
     if (client) {
       try {
         await client.query("ROLLBACK");
-      } catch (rollbackError) {
-        console.error("Checkout rollback error:", rollbackError);
-      }
+      } catch {}
     }
 
-    console.error("Checkout Error:", error);
-
+    console.error("Checkout error:", error);
     return res.status(500).json({
       success: false,
-      error: "Failed to create order",
+      message: "Checkout failed",
       details: error.message
     });
-
   } finally {
     if (client) client.release();
   }
 });
 
 // =====================================================
-// 2. CASHFREE CREATE PAYMENT SESSION
+// 5. CASHFREE CONFIG CHECK
+// GET /order/cashfree/config-check
+// =====================================================
+
+router.get("/cashfree/config-check", (req, res) => {
+  try {
+    const config = getCashfreeConfig();
+
+    return res.json({
+      success: true,
+      environment: config.environment,
+      baseUrl: config.baseUrl,
+      apiVersion: config.headers["x-api-version"],
+      appIdConfigured: true,
+      secretConfigured: true
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// =====================================================
+// 6. CREATE CASHFREE PAYMENT SESSION
 // POST /order/cashfree/create-order
 // =====================================================
 
 router.post("/cashfree/create-order", async (req, res) => {
+  const {
+    orderId,
+    userId,
+    paymentAmount,
+    customerPhone,
+    customerEmail
+  } = req.body;
+
+  if (!orderId || !userId ||
+      paymentAmount === undefined || !customerPhone) {
+    return res.status(400).json({
+      success: false,
+      message: "orderId, userId, paymentAmount and customerPhone are required"
+    });
+  }
+
+  const amount = money(paymentAmount);
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid payment amount"
+    });
+  }
+
+  if (!/^[6-9]\d{9}$/.test(String(customerPhone))) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid Indian mobile number"
+    });
+  }
+
   try {
-    const {
-      orderId,
-      userId,
-      paymentAmount,
-      customerPhone,
-      customerEmail
-    } = req.body;
-
-    if (
-      !orderId ||
-      !userId ||
-      paymentAmount === undefined ||
-      !customerPhone
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: "Missing required payment details"
-      });
-    }
-
-    const amount = money(paymentAmount);
-
-    if (!Number.isFinite(amount) || amount < 1) {
-      return res.status(400).json({
-        success: false,
-        error: "Payment amount must be at least ₹1.00"
-      });
-    }
-
-    if (!/^[6-9]\d{9}$/.test(String(customerPhone).trim())) {
-      return res.status(400).json({
-        success: false,
-        error: "Enter a valid 10-digit Indian mobile number"
-      });
-    }
-
     await ensureCashfreeTable();
 
     const config = getCashfreeConfig();
 
     const orderResult = await pool.query(
-      `SELECT *
-       FROM orders
+      `SELECT * FROM orders
        WHERE id = $1 AND user_id = $2`,
       [orderId, userId]
     );
@@ -383,34 +460,25 @@ router.post("/cashfree/create-order", async (req, res) => {
     if (!orderResult.rowCount) {
       return res.status(404).json({
         success: false,
-        error: "Order not found"
+        message: "Order not found"
       });
     }
 
     const order = orderResult.rows[0];
-    const amounts = getOrderAmounts(order);
+    const amounts = getAmounts(order);
 
     if (order.payment_method !== "upi") {
       return res.status(400).json({
         success: false,
-        error: "Cashfree is available only for UPI orders"
+        message: "This order is not a UPI order"
       });
     }
 
-    if (amounts.balanceDue <= 0) {
+    if (amount > amounts.balanceDue || amounts.balanceDue <= 0) {
       return res.status(400).json({
         success: false,
-        error: "No payment is due for this order"
-      });
-    }
-
-    if (amount > amounts.balanceDue) {
-      return res.status(400).json({
-        success: false,
-        error: "Payment amount exceeds balance due",
-        totalAmount: amounts.totalAmount,
-        advancePaid: amounts.advancePaid,
-        balanceDue: amounts.balanceDue
+        message: "Payment amount exceeds the outstanding balance",
+        ...amounts
       });
     }
 
@@ -419,12 +487,11 @@ router.post("/cashfree/create-order", async (req, res) => {
 
     const customerDetails = {
       customer_id: String(userId),
-      customer_phone: String(customerPhone).trim()
+      customer_phone: String(customerPhone)
     };
 
     if (customerEmail) {
-      customerDetails.customer_email =
-        String(customerEmail).trim();
+      customerDetails.customer_email = String(customerEmail);
     }
 
     const payload = {
@@ -437,17 +504,9 @@ router.post("/cashfree/create-order", async (req, res) => {
     if (process.env.CASHFREE_RETURN_URL) {
       payload.order_meta = {
         return_url:
-          `${String(process.env.CASHFREE_RETURN_URL).trim()}?order_id={order_id}`
+          `${process.env.CASHFREE_RETURN_URL}?order_id={order_id}`
       };
     }
-
-    console.log("Cashfree request configuration:", {
-      environment: config.environment,
-      baseUrl: config.baseUrl,
-      apiVersion: config.headers["x-api-version"],
-      appIdConfigured: Boolean(process.env.CASHFREE_APP_ID),
-      secretConfigured: Boolean(process.env.CASHFREE_SECRET_KEY)
-    });
 
     const response = await fetch(
       `${config.baseUrl}/orders`,
@@ -459,48 +518,42 @@ router.post("/cashfree/create-order", async (req, res) => {
       }
     );
 
-    const cashfreeData = await readJsonResponse(response);
+    const data = await readResponse(response);
 
     if (!response.ok) {
-      console.error("Cashfree API Error:", {
+      console.error("Cashfree create order rejected:", {
         status: response.status,
-        details: cashfreeData
+        details: data
       });
 
       return res.status(response.status).json({
         success: false,
-        error: "Cashfree order creation failed",
-        details: cashfreeData,
-        ...(response.status === 401 || response.status === 403
-          ? {
-              hint: "Check that CASHFREE_APP_ID and CASHFREE_SECRET_KEY belong to the same Cashfree environment and are configured on this Railway backend service."
-            }
-          : {})
+        message: "Cashfree order creation failed",
+        cashfreeStatus: response.status,
+        details: data
       });
     }
 
-    if (!cashfreeData.payment_session_id) {
+    if (!data.payment_session_id) {
       return res.status(502).json({
         success: false,
-        error: "Cashfree payment session was not returned"
+        message: "Cashfree did not return payment_session_id",
+        details: data
       });
     }
 
     await pool.query(
       `INSERT INTO cashfree_payments (
-        order_id,
-        cashfree_order_id,
-        payment_amount,
-        payment_status
+        order_id, cashfree_order_id,
+        payment_amount, payment_status
       )
-      VALUES ($1, $2, $3, 'PENDING')`,
+      VALUES ($1,$2,$3,'PENDING')`,
       [orderId, cashfreeOrderId, amount]
     );
 
     await pool.query(
       `UPDATE orders
-       SET cashfree_order_id = $1,
-           updated_at = NOW()
+       SET cashfree_order_id = $1
        WHERE id = $2 AND user_id = $3`,
       [cashfreeOrderId, orderId, userId]
     );
@@ -508,50 +561,35 @@ router.post("/cashfree/create-order", async (req, res) => {
     return res.status(201).json({
       success: true,
       message: "Cashfree payment session created",
-      orderId,
+      orderId: Number(orderId),
       cashfreeOrderId,
-      totalAmount: amounts.totalAmount,
-      requestedAdvanceAmount: amount,
-      advancePaid: amounts.advancePaid,
-      balanceDueBeforePayment: amounts.balanceDue,
-      balanceDueAfterSuccessfulPayment: money(
-        amounts.balanceDue - amount
-      ),
       paymentAmount: amount,
-      paymentSessionId: cashfreeData.payment_session_id,
+      paymentSessionId: data.payment_session_id,
       paymentStatus: "PENDING",
-      cashfreeEnvironment: config.environment,
-      nextStep:
-        "Complete payment and call POST /order/cashfree/verify-payment"
+      cashfreeEnvironment: config.environment
     });
-
   } catch (error) {
-    console.error("Cashfree Create Order Error:", error);
-
+    console.error("Cashfree create-order error:", error);
     return res.status(500).json({
       success: false,
-      error: "Unable to create Cashfree payment",
+      message: "Unable to create Cashfree payment session",
       details: error.message
     });
   }
 });
 
 // =====================================================
-// 3. VERIFY CASHFREE PAYMENT
+// 7. VERIFY CASHFREE PAYMENT
 // POST /order/cashfree/verify-payment
 // =====================================================
 
 router.post("/cashfree/verify-payment", async (req, res) => {
-  const {
-    orderId,
-    userId,
-    cashfreeOrderId
-  } = req.body;
+  const { orderId, userId, cashfreeOrderId } = req.body;
 
   if (!orderId || !userId || !cashfreeOrderId) {
     return res.status(400).json({
       success: false,
-      error: "orderId, userId and cashfreeOrderId are required"
+      message: "orderId, userId and cashfreeOrderId are required"
     });
   }
 
@@ -562,32 +600,21 @@ router.post("/cashfree/verify-payment", async (req, res) => {
 
     const config = getCashfreeConfig();
 
-    const orderResult = await pool.query(
-      `SELECT *
-       FROM orders
+    const result = await pool.query(
+      `SELECT * FROM orders
        WHERE id = $1 AND user_id = $2`,
       [orderId, userId]
     );
 
-    if (!orderResult.rowCount) {
+    if (!result.rowCount) {
       return res.status(404).json({
         success: false,
-        error: "Order not found"
-      });
-    }
-
-    const order = orderResult.rows[0];
-
-    if (order.payment_method !== "upi") {
-      return res.status(400).json({
-        success: false,
-        error: "This is not a UPI order"
+        message: "Order not found"
       });
     }
 
     const paymentResult = await pool.query(
-      `SELECT *
-       FROM cashfree_payments
+      `SELECT * FROM cashfree_payments
        WHERE order_id = $1 AND cashfree_order_id = $2`,
       [orderId, cashfreeOrderId]
     );
@@ -595,29 +622,24 @@ router.post("/cashfree/verify-payment", async (req, res) => {
     if (!paymentResult.rowCount) {
       return res.status(404).json({
         success: false,
-        error: "Cashfree payment record not found"
+        message: "Cashfree payment record not found"
       });
     }
 
-    const paymentRecord = paymentResult.rows[0];
+    const payment = paymentResult.rows[0];
 
-    if (paymentRecord.payment_status === "SUCCESS") {
-      const amounts = getOrderAmounts(order);
-
-      return res.status(200).json({
+    if (payment.payment_status === "SUCCESS") {
+      const amounts = getAmounts(result.rows[0]);
+      return res.json({
         success: true,
-        message: "Payment was already verified",
+        message: "Payment already verified",
         orderId,
-        cashfreeOrderId,
-        paymentStatus: order.payment_status,
-        totalAmount: amounts.totalAmount,
-        advancePaid: amounts.advancePaid,
-        balanceDue: amounts.balanceDue,
-        cfPaymentId: paymentRecord.cf_payment_id
+        ...amounts,
+        paymentStatus: "SUCCESS"
       });
     }
 
-    const cashfreeResponse = await fetch(
+    const response = await fetch(
       `${config.baseUrl}/orders/${encodeURIComponent(cashfreeOrderId)}/payments`,
       {
         method: "GET",
@@ -626,64 +648,42 @@ router.post("/cashfree/verify-payment", async (req, res) => {
       }
     );
 
-    const cashfreePayments =
-      await readJsonResponse(cashfreeResponse);
+    const payments = await readResponse(response);
 
-    if (!cashfreeResponse.ok) {
-      console.error(
-        "Cashfree verification error:",
-        cashfreePayments
-      );
-
+    if (!response.ok) {
       return res.status(502).json({
         success: false,
-        error: "Unable to verify payment with Cashfree",
-        details: cashfreePayments
+        message: "Cashfree verification request failed",
+        details: payments
       });
     }
 
-    if (!Array.isArray(cashfreePayments)) {
+    if (!Array.isArray(payments)) {
       return res.status(502).json({
         success: false,
-        error: "Unexpected Cashfree payment response"
+        message: "Unexpected Cashfree payment response"
       });
     }
 
-    const successfulPayment = cashfreePayments.find(
-      item =>
-        String(item.payment_status).toUpperCase() === "SUCCESS"
+    const successfulPayment = payments.find(
+      p => String(p.payment_status).toUpperCase() === "SUCCESS"
     );
 
     if (!successfulPayment) {
-      const latestPayment = cashfreePayments.length
-        ? cashfreePayments[cashfreePayments.length - 1]
-        : null;
-
       return res.status(202).json({
         success: false,
-        message: "Cashfree payment is not successful yet",
-        orderId,
-        cashfreeOrderId,
-        cashfreeStatus:
-          latestPayment?.payment_status || "PENDING",
-        paymentAmount: money(paymentRecord.payment_amount),
-        paymentStatus: "pending",
-        totalAmount: money(order.total_amount),
-        advancePaid: money(order.advance_paid),
-        balanceDue: money(order.balance_due)
+        message: "Payment is not successful yet",
+        paymentStatus: "PENDING"
       });
     }
 
-    const verifiedAmount =
-      money(successfulPayment.payment_amount);
-
-    const expectedAmount =
-      money(paymentRecord.payment_amount);
+    const verifiedAmount = money(successfulPayment.payment_amount);
+    const expectedAmount = money(payment.payment_amount);
 
     if (verifiedAmount !== expectedAmount) {
       return res.status(400).json({
         success: false,
-        error: "Cashfree payment amount does not match the requested amount",
+        message: "Verified payment amount mismatch",
         expectedAmount,
         verifiedAmount
       });
@@ -696,130 +696,89 @@ router.post("/cashfree/verify-payment", async (req, res) => {
     if (!cfPaymentId) {
       return res.status(502).json({
         success: false,
-        error: "Cashfree payment reference ID is missing"
+        message: "Cashfree payment reference is missing"
       });
     }
 
     client = await pool.connect();
-
     await client.query("BEGIN");
 
     const lockedPayment = await client.query(
-      `SELECT *
-       FROM cashfree_payments
+      `SELECT * FROM cashfree_payments
        WHERE order_id = $1 AND cashfree_order_id = $2
        FOR UPDATE`,
       [orderId, cashfreeOrderId]
     );
 
     if (!lockedPayment.rowCount) {
-      await client.query("ROLLBACK");
-
-      return res.status(404).json({
-        success: false,
-        error: "Payment record not found"
-      });
+      throw new Error("Payment record not found");
     }
 
     if (lockedPayment.rows[0].payment_status === "SUCCESS") {
-      const currentOrder = await client.query(
-        `SELECT *
-         FROM orders
-         WHERE id = $1
-         FOR UPDATE`,
+      await client.query("COMMIT");
+      const current = await pool.query(
+        `SELECT * FROM orders WHERE id = $1`,
         [orderId]
       );
-
-      await client.query("COMMIT");
-
-      const amounts = getOrderAmounts(currentOrder.rows[0]);
-
-      return res.status(200).json({
+      return res.json({
         success: true,
-        message: "Payment was already verified",
-        orderId,
-        cashfreeOrderId,
-        paymentStatus:
-          currentOrder.rows[0].payment_status,
-        totalAmount: amounts.totalAmount,
-        advancePaid: amounts.advancePaid,
-        balanceDue: amounts.balanceDue
+        message: "Payment already verified",
+        ...getAmounts(current.rows[0])
       });
     }
 
-    const lockedOrderResult = await client.query(
-      `SELECT *
-       FROM orders
+    const lockedOrder = await client.query(
+      `SELECT * FROM orders
        WHERE id = $1 AND user_id = $2
        FOR UPDATE`,
       [orderId, userId]
     );
 
-    if (!lockedOrderResult.rowCount) {
-      await client.query("ROLLBACK");
-
-      return res.status(404).json({
-        success: false,
-        error: "Order not found"
-      });
+    if (!lockedOrder.rowCount) {
+      throw new Error("Order not found");
     }
 
-    const lockedOrder = lockedOrderResult.rows[0];
-    const oldAmounts = getOrderAmounts(lockedOrder);
+    const currentOrder = lockedOrder.rows[0];
+    const amounts = getAmounts(currentOrder);
 
-    if (verifiedAmount > oldAmounts.balanceDue) {
-      await client.query("ROLLBACK");
-
-      return res.status(400).json({
-        success: false,
-        error: "Verified payment exceeds the remaining order balance",
-        totalAmount: oldAmounts.totalAmount,
-        advancePaid: oldAmounts.advancePaid,
-        balanceDue: oldAmounts.balanceDue,
-        verifiedAmount
-      });
+    if (verifiedAmount > amounts.balanceDue) {
+      throw new Error("Payment exceeds outstanding balance");
     }
 
     const newAdvancePaid = money(
-      oldAmounts.advancePaid + verifiedAmount
+      amounts.advancePaid + verifiedAmount
     );
 
     const newBalanceDue = money(
-      Math.max(
-        0,
-        oldAmounts.totalAmount - newAdvancePaid
-      )
+      amounts.totalAmount - newAdvancePaid
     );
 
-    const newPaymentStatus =
-      newBalanceDue === 0
-        ? "completed"
-        : "partial_paid";
+    const newStatus = newBalanceDue === 0
+      ? "completed"
+      : "partial_paid";
 
     await client.query(
       `UPDATE cashfree_payments
        SET payment_status = 'SUCCESS',
            cf_payment_id = $1,
            updated_at = NOW()
-       WHERE order_id = $2
-         AND cashfree_order_id = $3`,
+       WHERE order_id = $2 AND cashfree_order_id = $3`,
       [cfPaymentId, orderId, cashfreeOrderId]
     );
 
-    const updatedOrderResult = await client.query(
+    const updated = await client.query(
       `UPDATE orders
        SET advance_paid = $1,
            balance_due = $2,
            payment_status = $3,
            payment_reference_id = $4,
-           payment_verified_at = NOW(),
-           updated_at = NOW()
+           payment_verified_at = NOW()
        WHERE id = $5
        RETURNING *`,
       [
         newAdvancePaid,
         newBalanceDue,
-        newPaymentStatus,
+        newStatus,
         cfPaymentId,
         orderId
       ]
@@ -832,429 +791,224 @@ router.post("/cashfree/verify-payment", async (req, res) => {
 
     await client.query("COMMIT");
 
-    const updatedOrder = updatedOrderResult.rows[0];
-
-    return res.status(200).json({
+    return res.json({
       success: true,
-      message: "Cashfree payment verified successfully",
+      message: "Payment verified successfully",
       orderId,
       cashfreeOrderId,
       cfPaymentId,
       paymentStatus: "SUCCESS",
-      orderPaymentStatus: newPaymentStatus,
-      totalAmount: money(updatedOrder.total_amount),
-      paymentAmount: verifiedAmount,
-      advancePaid: money(updatedOrder.advance_paid),
-      balanceDue: money(updatedOrder.balance_due),
-      paymentVerifiedAt:
-        updatedOrder.payment_verified_at,
-      cartCleared: true
+      ...getAmounts(updated.rows[0])
     });
-
   } catch (error) {
     if (client) {
       try {
         await client.query("ROLLBACK");
-      } catch (rollbackError) {
-        console.error("Rollback error:", rollbackError);
-      }
+      } catch {}
     }
 
-    console.error(
-      "Cashfree Verify Payment Error:",
-      error
-    );
-
+    console.error("Cashfree verification error:", error);
     return res.status(500).json({
       success: false,
-      error: "Payment verification failed",
+      message: "Payment verification failed",
       details: error.message
     });
-
   } finally {
     if (client) client.release();
   }
 });
 
 // =====================================================
-// 4. GET ALL ORDERS
+// 8. GET ALL ORDERS
 // GET /order/all
 // =====================================================
 
 router.get("/all", async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT *
-       FROM orders
-       ORDER BY order_date DESC`
+      `SELECT * FROM orders ORDER BY order_date DESC`
     );
 
-    return res.status(200).json(result.rows);
-
+    return res.json({
+      success: true,
+      orders: result.rows
+    });
   } catch (error) {
-    console.error("Fetching orders failed:", error);
-
+    console.error("Get all orders error:", error);
     return res.status(500).json({
-      error: "Server error"
+      success: false,
+      message: "Unable to fetch orders"
     });
   }
 });
 
 // =====================================================
-// 5. GET ORDERS BY USER
+// 9. GET USER ORDERS
 // GET /order/list/:userId
 // =====================================================
 
 router.get("/list/:userId", async (req, res) => {
-  const { userId } = req.params;
-
   try {
     const result = await pool.query(
-      `SELECT *
-       FROM orders
+      `SELECT * FROM orders
        WHERE user_id = $1
        ORDER BY order_date DESC`,
-      [userId]
+      [req.params.userId]
     );
 
-    const orders = result.rows.map(order => {
-      const summary = order.order_summary || [];
-
-      const items =
-        typeof summary === "string"
-          ? JSON.parse(summary)
-          : summary;
-
-      const address = order.address;
-
-      return {
-        orderId: order.id,
-        createdAt: order.order_date || order.created_at,
-        status: order.status || "processing",
-        paymentStatus:
-          order.payment_status || "pending",
-        paymentMethod: order.payment_method,
-
-        address:
-          typeof address === "string"
-            ? JSON.parse(address)
-            : address,
-
-        totalAmount: money(order.total_amount),
-        advancePaid: money(order.advance_paid),
-        balanceDue: money(order.balance_due),
-        initialPaymentType:
-          order.initial_payment_type,
-
-        ordersummary: items.map(item => ({
-          title: item.name || "Unknown Product",
-          quantity: item.quantity || 1,
-          purity: item.purity || null,
-          price: money(item.price),
-          image: item.image || null
-        }))
-      };
+    return res.json({
+      success: true,
+      orders: result.rows.map(order => ({
+        ...order,
+        address: parseJson(order.address, order.address),
+        order_summary: parseJson(order.order_summary, [])
+      }))
     });
-
-    return res.status(200).json({ orders });
-
   } catch (error) {
-    console.error("Error fetching orders:", error);
-
+    console.error("Get user orders error:", error);
     return res.status(500).json({
-      error: "Failed to fetch orders"
+      success: false,
+      message: "Unable to fetch user orders"
     });
   }
 });
 
 // =====================================================
-// 6. GET PARTICULAR ORDER
+// 10. GET ORDER DETAILS
 // GET /order/details/:orderId
 // =====================================================
 
 router.get("/details/:orderId", async (req, res) => {
   try {
-    const { orderId } = req.params;
-
     const result = await pool.query(
-      `SELECT *
-       FROM orders
-       WHERE id = $1`,
-      [orderId]
+      `SELECT * FROM orders WHERE id = $1`,
+      [req.params.orderId]
     );
 
     if (!result.rowCount) {
       return res.status(404).json({
         success: false,
-        error: "Order not found"
+        message: "Order not found"
       });
     }
 
     const order = result.rows[0];
-    const amounts = getOrderAmounts(order);
 
-    return res.status(200).json({
+    return res.json({
       success: true,
-      orderId: order.id,
-      userId: order.user_id,
-      status: order.status,
-      paymentMethod: order.payment_method,
-      paymentStatus: order.payment_status,
-      totalAmount: amounts.totalAmount,
-      advancePaid: amounts.advancePaid,
-      balanceDue: amounts.balanceDue,
-      initialPaymentType:
-        order.initial_payment_type,
-      cashfreeOrderId: order.cashfree_order_id,
-      paymentReferenceId:
-        order.payment_reference_id,
-      paymentVerifiedAt:
-        order.payment_verified_at,
-      address: order.address,
-      orderSummary: order.order_summary,
-      orderDate: order.order_date
+      order: {
+        ...order,
+        ...getAmounts(order),
+        address: parseJson(order.address, order.address),
+        order_summary: parseJson(order.order_summary, [])
+      }
     });
-
   } catch (error) {
-    console.error("Get Order Details Error:", error);
-
+    console.error("Order details error:", error);
     return res.status(500).json({
       success: false,
-      error: "Failed to fetch order details"
+      message: "Unable to fetch order details"
     });
   }
 });
 
 // =====================================================
-// 7. UPDATE ORDER STATUS
+// 11. UPDATE ORDER STATUS
 // PUT /order/update-status
 // =====================================================
 
 router.put("/update-status", async (req, res) => {
   const { orderId, status } = req.body;
 
-  if (req.body.paymentStatus !== undefined) {
-    return res.status(403).json({
-      success: false,
-      error: "Payment status can only be changed after server-side Cashfree verification"
-    });
-  }
+  const allowedStatuses = [
+    "processing",
+    "confirmed",
+    "shipped",
+    "delivered",
+    "cancelled"
+  ];
 
-  if (!orderId) {
+  if (!orderId || !allowedStatuses.includes(status)) {
     return res.status(400).json({
-      error: "Order ID is required"
+      success: false,
+      message: "Invalid orderId or status"
     });
   }
 
   try {
     const result = await pool.query(
       `UPDATE orders
-       SET status = COALESCE($1, status),
-           updated_at = NOW()
+       SET status = $1
        WHERE id = $2
        RETURNING *`,
-      [status || null, orderId]
+      [status, orderId]
     );
 
     if (!result.rowCount) {
       return res.status(404).json({
+        success: false,
         message: "Order not found"
       });
     }
 
-    return res.status(200).json({
-      message: "Order status updated successfully",
+    return res.json({
+      success: true,
+      message: "Order status updated",
       order: result.rows[0]
     });
-
   } catch (error) {
-    console.error("Failed to update status:", error);
-
+    console.error("Update status error:", error);
     return res.status(500).json({
-      message: "Failed to update order status"
+      success: false,
+      message: "Unable to update order status"
     });
   }
 });
 
 // =====================================================
-// 8. UPDATE PAYMENT STATUS
+// 12. DISABLE DIRECT PAYMENT STATUS UPDATE
 // PUT /order/update-payment-status
 // =====================================================
 
 router.put("/update-payment-status", async (req, res) => {
   return res.status(403).json({
     success: false,
-    error: "Direct payment-status updates are disabled. Payment status is updated only by /cashfree/verify-payment after Cashfree confirms SUCCESS."
+    message: "Payment status can only be changed after server-side Cashfree verification"
   });
 });
 
 // =====================================================
-// 9. DELETE ORDER
+// 13. DELETE ORDER
 // DELETE /order/delete/:orderId
 // =====================================================
 
 router.delete("/delete/:orderId", async (req, res) => {
-  const { orderId } = req.params;
-
   try {
     const result = await pool.query(
       `DELETE FROM orders
        WHERE id = $1
-       RETURNING *`,
-      [orderId]
+       RETURNING id`,
+      [req.params.orderId]
     );
 
     if (!result.rowCount) {
       return res.status(404).json({
+        success: false,
         message: "Order not found"
       });
     }
 
-    return res.status(200).json({
-      message: "Order deleted successfully",
-      order: result.rows[0]
+    return res.json({
+      success: true,
+      message: "Order deleted successfully"
     });
-
   } catch (error) {
-    console.error("Error deleting order:", error);
-
+    console.error("Delete order error:", error);
     return res.status(500).json({
-      error: "Internal server error"
+      success: false,
+      message: "Unable to delete order"
     });
   }
 });
-
-// =====================================================
-// 10. ADD PRODUCT TO CART
-// POST /order/addcart
-// =====================================================
-
-router.post("/addcart", async (req, res) => {
-  const { userId, product } = req.body;
-
-  if (!userId || !product?.name) {
-    return res.status(400).json({
-      message: "Missing required fields"
-    });
-  }
-
-  const price = Number(product.price);
-  const quantity = Number(product.quantity || 1);
-
-  if (
-    !Number.isFinite(price) ||
-    price < 0 ||
-    !Number.isFinite(quantity) ||
-    quantity <= 0
-  ) {
-    return res.status(400).json({
-      message: "Invalid product price or quantity"
-    });
-  }
-
-  try {
-    await pool.query(
-      `INSERT INTO carts (
-        user_id,
-        image,
-        name,
-        price,
-        quantity,
-        weight,
-        purity,
-        added_at
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())`,
-      [
-        userId,
-        product.image || null,
-        product.name,
-        price,
-        quantity,
-        product.weight || null,
-        product.purity || null
-      ]
-    );
-
-    return res.status(200).json({
-      message: "Product added to cart successfully"
-    });
-
-  } catch (error) {
-    console.error("Error adding to cart:", error);
-
-    return res.status(500).json({
-      message: "Internal server error"
-    });
-  }
-});
-
-// =====================================================
-// 11. GET CART
-// GET /order/cartlist/:userId
-// =====================================================
-
-router.get("/cartlist/:userId", async (req, res) => {
-  const { userId } = req.params;
-
-  try {
-    const result = await pool.query(
-      `SELECT *
-       FROM carts
-       WHERE user_id = $1`,
-      [userId]
-    );
-
-    return res.status(200).json({
-      cart: result.rows
-    });
-
-  } catch (error) {
-    console.error("Error fetching cart:", error);
-
-    return res.status(500).json({
-      error: "Failed to fetch cart items"
-    });
-  }
-});
-
-// =====================================================
-// 12. DELETE CART ITEM
-// DELETE /order/cartdelete/:cartId
-// =====================================================
-
-router.delete("/cartdelete/:cartId", async (req, res) => {
-  const { cartId } = req.params;
-
-  try {
-    const result = await pool.query(
-      `DELETE FROM carts
-       WHERE id = $1
-       RETURNING *`,
-      [cartId]
-    );
-
-    if (!result.rowCount) {
-      return res.status(404).json({
-        message: "Cart item not found"
-      });
-    }
-
-    return res.status(200).json({
-      message: "Cart item deleted successfully"
-    });
-
-  } catch (error) {
-    console.error("Error deleting cart item:", error);
-
-    return res.status(500).json({
-      message: "Internal server error"
-    });
-  }
-});
-
-// =====================================================
-// EXPORT ROUTER
-// =====================================================
 
 module.exports = router;
