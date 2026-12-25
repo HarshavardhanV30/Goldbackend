@@ -26,7 +26,7 @@ const ensureCashfreeTable = async () => {
   `);
 };
 
-// Trim Railway environment variables before using them.
+// Cashfree configuration
 const getCashfreeConfig = () => {
   const environment = String(process.env.CASHFREE_ENV || "SANDBOX")
     .trim()
@@ -47,7 +47,7 @@ const getCashfreeConfig = () => {
 
   if (!appId || !secretKey) {
     throw new Error(
-      "Cashfree credentials are missing. Set CASHFREE_APP_ID and CASHFREE_SECRET_KEY on the backend service."
+      "Cashfree credentials are missing. Configure CASHFREE_APP_ID and CASHFREE_SECRET_KEY in Railway."
     );
   }
 
@@ -61,6 +61,7 @@ const getCashfreeConfig = () => {
 
     headers: {
       "Content-Type": "application/json",
+      "Accept": "application/json",
       "x-client-id": appId,
       "x-client-secret": secretKey,
       "x-api-version": apiVersion
@@ -68,7 +69,7 @@ const getCashfreeConfig = () => {
   };
 };
 
-// Safely parse Cashfree responses.
+// Parse Cashfree responses
 const readJsonResponse = async response => {
   const raw = await response.text();
 
@@ -83,9 +84,11 @@ const readJsonResponse = async response => {
   }
 };
 
+// Currency helper
 const money = value =>
   Number(Number(value || 0).toFixed(2));
 
+// Order amount helper
 const getOrderAmounts = order => {
   const totalAmount = money(order.total_amount);
   const advancePaid = money(order.advance_paid);
@@ -100,7 +103,7 @@ const getOrderAmounts = order => {
 
 // =====================================================
 // 1. CHECKOUT
-// POST /orders/checkout
+// POST /order/checkout
 // =====================================================
 
 router.post("/checkout", async (req, res) => {
@@ -199,7 +202,6 @@ router.post("/checkout", async (req, res) => {
       });
     }
 
-    // Requested payment is not a verified payment.
     let advancePaid = 0;
     let balanceDue = subtotal;
     let paymentStatus = "pending";
@@ -275,8 +277,6 @@ router.post("/checkout", async (req, res) => {
 
     const order = insertResult.rows[0];
 
-    // COD cart clearing remains unchanged.
-    // UPI cart is retained until successful payment.
     if (method === "cod") {
       await client.query(
         `DELETE FROM carts WHERE user_id = $1`,
@@ -300,7 +300,7 @@ router.post("/checkout", async (req, res) => {
       status: "processing",
       nextStep:
         method === "upi"
-          ? "Call POST /orders/cashfree/create-order to start payment"
+          ? "Call POST /order/cashfree/create-order to start payment"
           : "Order placed successfully"
     });
 
@@ -328,7 +328,7 @@ router.post("/checkout", async (req, res) => {
 
 // =====================================================
 // 2. CASHFREE CREATE PAYMENT SESSION
-// POST /orders/cashfree/create-order
+// POST /order/cashfree/create-order
 // =====================================================
 
 router.post("/cashfree/create-order", async (req, res) => {
@@ -359,6 +359,13 @@ router.post("/cashfree/create-order", async (req, res) => {
       return res.status(400).json({
         success: false,
         error: "Payment amount must be at least ₹1.00"
+      });
+    }
+
+    if (!/^[6-9]\d{9}$/.test(String(customerPhone).trim())) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a valid 10-digit Indian mobile number"
       });
     }
 
@@ -434,19 +441,31 @@ router.post("/cashfree/create-order", async (req, res) => {
       };
     }
 
+    console.log("Cashfree request configuration:", {
+      environment: config.environment,
+      baseUrl: config.baseUrl,
+      apiVersion: config.headers["x-api-version"],
+      appIdConfigured: Boolean(process.env.CASHFREE_APP_ID),
+      secretConfigured: Boolean(process.env.CASHFREE_SECRET_KEY)
+    });
+
     const response = await fetch(
       `${config.baseUrl}/orders`,
       {
         method: "POST",
         headers: config.headers,
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20000)
       }
     );
 
     const cashfreeData = await readJsonResponse(response);
 
     if (!response.ok) {
-      console.error("Cashfree API Error:", cashfreeData);
+      console.error("Cashfree API Error:", {
+        status: response.status,
+        details: cashfreeData
+      });
 
       return res.status(response.status).json({
         success: false,
@@ -454,7 +473,7 @@ router.post("/cashfree/create-order", async (req, res) => {
         details: cashfreeData,
         ...(response.status === 401 || response.status === 403
           ? {
-              hint: "Cashfree rejected authentication. Check that CASHFREE_APP_ID and CASHFREE_SECRET_KEY belong to the same Cashfree environment (Sandbox or Production) and are configured on this Railway backend service."
+              hint: "Check that CASHFREE_APP_ID and CASHFREE_SECRET_KEY belong to the same Cashfree environment and are configured on this Railway backend service."
             }
           : {})
       });
@@ -467,7 +486,6 @@ router.post("/cashfree/create-order", async (req, res) => {
       });
     }
 
-    // Save this payment attempt.
     await pool.query(
       `INSERT INTO cashfree_payments (
         order_id,
@@ -504,7 +522,7 @@ router.post("/cashfree/create-order", async (req, res) => {
       paymentStatus: "PENDING",
       cashfreeEnvironment: config.environment,
       nextStep:
-        "Complete payment and call POST /orders/cashfree/verify-payment"
+        "Complete payment and call POST /order/cashfree/verify-payment"
     });
 
   } catch (error) {
@@ -520,7 +538,7 @@ router.post("/cashfree/create-order", async (req, res) => {
 
 // =====================================================
 // 3. VERIFY CASHFREE PAYMENT
-// POST /orders/cashfree/verify-payment
+// POST /order/cashfree/verify-payment
 // =====================================================
 
 router.post("/cashfree/verify-payment", async (req, res) => {
@@ -583,7 +601,6 @@ router.post("/cashfree/verify-payment", async (req, res) => {
 
     const paymentRecord = paymentResult.rows[0];
 
-    // Prevent applying the same payment twice.
     if (paymentRecord.payment_status === "SUCCESS") {
       const amounts = getOrderAmounts(order);
 
@@ -600,12 +617,12 @@ router.post("/cashfree/verify-payment", async (req, res) => {
       });
     }
 
-    // Verify the actual payment directly with Cashfree.
     const cashfreeResponse = await fetch(
       `${config.baseUrl}/orders/${encodeURIComponent(cashfreeOrderId)}/payments`,
       {
         method: "GET",
-        headers: config.headers
+        headers: config.headers,
+        signal: AbortSignal.timeout(20000)
       }
     );
 
@@ -663,7 +680,6 @@ router.post("/cashfree/verify-payment", async (req, res) => {
     const expectedAmount =
       money(paymentRecord.payment_amount);
 
-    // Never trust an amount supplied by the app.
     if (verifiedAmount !== expectedAmount) {
       return res.status(400).json({
         success: false,
@@ -684,7 +700,6 @@ router.post("/cashfree/verify-payment", async (req, res) => {
       });
     }
 
-    // Lock and update both records in one transaction.
     client = await pool.connect();
 
     await client.query("BEGIN");
@@ -706,7 +721,6 @@ router.post("/cashfree/verify-payment", async (req, res) => {
       });
     }
 
-    // Another request may have verified it while this request was running.
     if (lockedPayment.rows[0].payment_status === "SUCCESS") {
       const currentOrder = await client.query(
         `SELECT *
@@ -811,7 +825,6 @@ router.post("/cashfree/verify-payment", async (req, res) => {
       ]
     );
 
-    // Clear cart only after confirmed payment.
     await client.query(
       `DELETE FROM carts WHERE user_id = $1`,
       [userId]
@@ -865,7 +878,7 @@ router.post("/cashfree/verify-payment", async (req, res) => {
 
 // =====================================================
 // 4. GET ALL ORDERS
-// GET /orders/all
+// GET /order/all
 // =====================================================
 
 router.get("/all", async (req, res) => {
@@ -889,7 +902,7 @@ router.get("/all", async (req, res) => {
 
 // =====================================================
 // 5. GET ORDERS BY USER
-// GET /orders/list/:userId
+// GET /order/list/:userId
 // =====================================================
 
 router.get("/list/:userId", async (req, res) => {
@@ -956,7 +969,7 @@ router.get("/list/:userId", async (req, res) => {
 
 // =====================================================
 // 6. GET PARTICULAR ORDER
-// GET /orders/details/:orderId
+// GET /order/details/:orderId
 // =====================================================
 
 router.get("/details/:orderId", async (req, res) => {
@@ -1014,13 +1027,12 @@ router.get("/details/:orderId", async (req, res) => {
 
 // =====================================================
 // 7. UPDATE ORDER STATUS
-// PUT /orders/update-status
+// PUT /order/update-status
 // =====================================================
 
 router.put("/update-status", async (req, res) => {
   const { orderId, status } = req.body;
 
-  // Payment status must never be changed through this route.
   if (req.body.paymentStatus !== undefined) {
     return res.status(403).json({
       success: false,
@@ -1066,11 +1078,9 @@ router.put("/update-status", async (req, res) => {
 
 // =====================================================
 // 8. UPDATE PAYMENT STATUS
-// PUT /orders/update-payment-status
+// PUT /order/update-payment-status
 // =====================================================
 
-// Direct payment-status changes are disabled.
-// Only Cashfree server-side verification can mark a payment successful.
 router.put("/update-payment-status", async (req, res) => {
   return res.status(403).json({
     success: false,
@@ -1080,7 +1090,7 @@ router.put("/update-payment-status", async (req, res) => {
 
 // =====================================================
 // 9. DELETE ORDER
-// DELETE /orders/delete/:orderId
+// DELETE /order/delete/:orderId
 // =====================================================
 
 router.delete("/delete/:orderId", async (req, res) => {
@@ -1116,7 +1126,7 @@ router.delete("/delete/:orderId", async (req, res) => {
 
 // =====================================================
 // 10. ADD PRODUCT TO CART
-// POST /orders/addcart
+// POST /order/addcart
 // =====================================================
 
 router.post("/addcart", async (req, res) => {
@@ -1181,7 +1191,7 @@ router.post("/addcart", async (req, res) => {
 
 // =====================================================
 // 11. GET CART
-// GET /orders/cartlist/:userId
+// GET /order/cartlist/:userId
 // =====================================================
 
 router.get("/cartlist/:userId", async (req, res) => {
@@ -1210,7 +1220,7 @@ router.get("/cartlist/:userId", async (req, res) => {
 
 // =====================================================
 // 12. DELETE CART ITEM
-// DELETE /orders/cartdelete/:cartId
+// DELETE /order/cartdelete/:cartId
 // =====================================================
 
 router.delete("/cartdelete/:cartId", async (req, res) => {
